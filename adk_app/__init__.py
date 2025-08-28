@@ -1,0 +1,1 @@
+# empty on purpose – the ADK CLI can still import adk_app.agent:root_agent
