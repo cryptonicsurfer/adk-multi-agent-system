@@ -1,11 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { FolderIcon, DocumentIcon, PhotoIcon, TableCellsIcon, CloudArrowDownIcon, ArrowPathIcon } from '@heroicons/react/24/outline';
+import { Badge } from '@/components/ui/badge';
 
 interface FileItem {
   name: string;
   path?: string;
   size?: number;
   type: string;
+  timestamp?: string; // For 'new' badge logic
+}
+
+interface Artifact {
+  key: string;
+  mime_type: string;
+  size?: number;
+  timestamp?: string;
 }
 
 interface FileBrowserProps {
@@ -26,36 +35,70 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ sessionId, onFileSelect }) =>
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchFiles = async () => {
-    // Use a default session ID if none provided - we still want to see local files
-    const effectiveSessionId = sessionId || 'default';
+  const fetchFiles = useCallback(async () => {
+    if (!sessionId) {
+      setFiles({ workspace_files: [], temp_artifacts_files: [], artifacts: [] });
+      return;
+    }
     
     setLoading(true);
     setError(null);
     
     try {
-      const response = await fetch(`/api/files/${effectiveSessionId}`);
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error(`API Error (${response.status}):`, errorText);
-        throw new Error(`Failed to fetch files: ${response.status} ${response.statusText}`);
+      // Fetch local files and session artifacts concurrently
+      const [localFilesResponse, artifactsResponse] = await Promise.all([
+        fetch(`http://localhost:8000/api/files/${sessionId}`),
+        fetch(`http://localhost:8000/sessions/${sessionId}/artifacts`)
+      ]);
+
+      // Process local files response
+      const localFilesData = localFilesResponse.ok
+        ? await localFilesResponse.json()
+        : { workspace_files: [], temp_artifacts_files: [] };
+
+      if (!localFilesResponse.ok) {
+          console.error(`API Error fetching local files (${localFilesResponse.status}):`, await localFilesResponse.text());
       }
-      const data = await response.json();
-      setFiles(data);
+
+      // Process artifacts response
+      const artifactsData = artifactsResponse.ok
+        ? await artifactsResponse.json()
+        : { artifacts: [] };
+
+      if (!artifactsResponse.ok) {
+          console.error(`API Error fetching artifacts (${artifactsResponse.status}):`, await artifactsResponse.text());
+      }
+
+      // Transform artifacts to match the FileItem interface
+      const transformedArtifacts = (artifactsData.artifacts || []).map((art: Artifact) => ({
+        name: art.key,
+        size: art.size,
+        type: 'artifact',
+        timestamp: art.timestamp,
+      }));
+
+      setFiles({
+        workspace_files: localFilesData.workspace_files || [],
+        temp_artifacts_files: localFilesData.temp_artifacts_files || [],
+        artifacts: transformedArtifacts,
+      });
+
     } catch (err) {
-      setError('Failed to load files');
+      setError('Failed to load files from one or more sources.');
       console.error('Error fetching files:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, [sessionId]);
 
   useEffect(() => {
-    fetchFiles();
-    // Refresh every 5 seconds
-    const interval = setInterval(fetchFiles, 5000);
-    return () => clearInterval(interval);
-  }, [sessionId]);
+    if (sessionId) {
+      fetchFiles();
+      // Refresh every 5 seconds
+      const interval = setInterval(fetchFiles, 5000);
+      return () => clearInterval(interval);
+    }
+  }, [sessionId, fetchFiles]);
 
   const getFileIcon = (type: string) => {
     if (type === 'csv' || type === 'xlsx') {
@@ -87,19 +130,33 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ sessionId, onFileSelect }) =>
         <div className="text-sm text-gray-400 ml-7">No files</div>
       ) : (
         <div className="space-y-1">
-          {files.map((file, idx) => (
-            <div
-              key={idx}
-              className="flex items-center gap-2 px-2 py-1 hover:bg-gray-50 rounded cursor-pointer"
-              onClick={() => onFileSelect?.(file)}
-            >
-              {getFileIcon(file.type)}
-              <span className="text-sm text-gray-700 flex-1 truncate">{file.name}</span>
-              {file.size && (
-                <span className="text-xs text-gray-400">{formatFileSize(file.size)}</span>
-              )}
-            </div>
-          ))}
+          {files.map((file, idx) => {
+            const isNew = file.type === 'artifact' && file.timestamp && (new Date().getTime() - new Date(file.timestamp).getTime()) < 10000;
+            return (
+              <div
+                key={idx}
+                className="flex items-center gap-2 px-2 py-1 hover:bg-gray-50 rounded cursor-pointer group"
+                onClick={() => {
+                  if (file.type === 'artifact') {
+                    window.open(`http://localhost:8000/artifacts/${sessionId}/${file.name}`, '_blank');
+                  } else {
+                    onFileSelect?.(file);
+                  }
+                }}
+              >
+                {getFileIcon(file.type)}
+                <span className="text-sm text-gray-700 flex-1 truncate">{file.name}</span>
+                {isNew && (
+                  <Badge variant="default" className="bg-blue-500 hover:bg-blue-600 text-white animate-pulse">
+                    NEW
+                  </Badge>
+                )}
+                {file.size && (
+                  <span className="text-xs text-gray-400">{formatFileSize(file.size)}</span>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -138,7 +195,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ sessionId, onFileSelect }) =>
         />
 
         <FileList
-          title="Uploaded Artifacts"
+          title="Processed Artifacts"
           files={files.artifacts}
           icon={<CloudArrowDownIcon className="h-5 w-5 text-purple-500" />}
         />
@@ -148,7 +205,7 @@ const FileBrowser: React.FC<FileBrowserProps> = ({ sessionId, onFileSelect }) =>
         <div className="text-xs text-gray-400">
           <div>📁 Workspace: /workspace</div>
           <div>📦 Temp: /temp_artifacts</div>
-          <div>☁️ Artifacts: In-memory storage</div>
+          <div>☁️ Artifacts: From session</div>
         </div>
       </div>
     </div>
